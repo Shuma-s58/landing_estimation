@@ -34,10 +34,17 @@ python -m unittest -v
 4. `cp config.example.json config.json`。例は仮想カメラ専用。
    c1_url、c2_device、検出対象の英語名target、confidence、weightsを設定する。
    両カメラを実際の解像度で校正し、下記パラメータを実測値に置換した後に calibrated を true にする。
-5. まず `python main.py --config config.json --stationary` で標準出力を確認する。
-   --stationary は操作者による静止確認であり、移動開始前に処理を停止する。
-   ブリッジ準備後のみ `--post http://JETSON_IP:8100/landing` を追加する。
-   URLとポートは仮の例。信頼できるLAN内に限定する。終了はCtrl+C。
+5. 各PCの `~/.config/robot_network.json` に実際のIPv4アドレスを保存する。
+   記入例は `{"jetson_ip":"192.0.2.10","florence_ip":"192.0.2.20"}`。
+   c1_url がテンプレートのままならJetsonの /video を使う。明示したURLが優先される。
+6. 校正した姿勢で静止している場合だけ config.json の stationary を true にする。
+   自動で静止判定はしない。毎回の確認には false のまま `--stationary` を指定する。
+   移動開始前に推定を止める。
+7. `python main.py --no-post` で結果を確認後、`python main.py` で起動する。
+   既定の設定ファイルはmain.pyと同じ場所のconfig.json。
+   テンプレートの post_to_jetson=true ならJetsonの8100番 /landing に送信し、
+   条件成立時に車体が動き得る。falseまたはキーなしなら標準出力のみ。
+   `--config PATH` と `--post URL` で個別指定可能。デモは送信しない。
 
 ## 校正と推定
 

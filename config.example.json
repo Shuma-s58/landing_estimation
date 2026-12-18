@@ -1,5 +1,7 @@
 {
   "calibrated": false,
+  "stationary": false,
+  "post_to_jetson": true,
   "c1_url": "http://JETSON_IP:8000/video",
   "c2_device": 0,
   "weights": "yolov8s-worldv2.pt",
