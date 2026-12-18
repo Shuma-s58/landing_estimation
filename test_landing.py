@@ -85,8 +85,49 @@ class LandingTests(unittest.TestCase):
     @patch('builtins.print')
     @patch('main.urlopen')
     def test_post(self, send, output):
+        send.return_value.__enter__.return_value.read.return_value = (
+            b'{"ready":true,"radius_m":0.5,"speed_mps":1.0,"delay_s":0}')
         result = list(simulate(self.tracker))[-1]
         publish(result, 'http://localhost/landing')
         request = send.call_args[0][0]
         self.assertEqual(request.get_method(), 'POST')
         self.assertEqual(json.loads(request.data), result)
+
+    def flight(self, ys):
+        for i, y in enumerate(ys):
+            t = i * .03
+            point = np.array([0., y, 1.5 - .5*G*t*t])
+            stamp = self.t + i * 30_000_000
+            views = [[c.project(point)] for c in self.tracker.cameras]
+            yield self.tracker.observe((stamp, stamp), views, stamp)
+
+    def test_reversal(self):
+        self.tracker.require_outbound = True
+        results = list(self.flight([-.03, -.02, -.01, 0., -.01, -.02, -.03, -.04, -.05, -.06]))
+        self.assertFalse(any(r['valid'] for r in results[:8]))
+        self.assertTrue(results[8]['valid'])
+        self.assertEqual(results[8]['samples'], 5)
+        self.assertEqual(results[8]['return_id'], results[9]['return_id'])
+        self.assertAlmostEqual(results[9]['vy_mps'], -1/3)
+        self.assertAlmostEqual(results[9]['y_m'], -(math.sqrt(3/G)-.09)/3)
+
+    def test_direction_and_boundary(self):
+        for ys in ([-.1+i*.01 for i in range(7)], [.001, 0]*4,
+                   [.4-i*.01 for i in range(7)], [0, -.01, -.02, -.01, 0, -.01, -.02]):
+            self.tracker.reset()
+            self.assertFalse(any(r['valid'] for r in self.flight(ys)))
+        self.tracker.require_outbound = True
+        self.tracker.reset()
+        self.assertFalse(any(r['valid'] for r in simulate(self.tracker)))
+
+    @patch('builtins.print')
+    @patch('main.urlopen')
+    def test_silent_until_return(self, send, output):
+        for result in self.flight([-.1+i*.01 for i in range(7)]):
+            publish(result, 'http://localhost/landing')
+        send.assert_not_called()
+        output.assert_not_called()
+        self.tracker.reset()
+        send.return_value.__enter__.return_value.read.return_value = b'{"ready":false}'
+        publish(list(simulate(self.tracker))[-1], 'http://localhost/landing')
+        send.assert_called_once_with('http://localhost/ready', timeout=.1)

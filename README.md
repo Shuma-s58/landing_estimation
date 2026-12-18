@@ -61,19 +61,30 @@ python -m unittest -v
   最小二乗推定する。空気抵抗やバウンドは扱わない。最大残差4 cm超、予測時間2秒超、
   接地済みや範囲外は無効。しきい値は暫定で実測検証が必要。
 
-## Jetsonへの暫定JSON契約
+## 返球条件と通信
 
-1観測ごとにJSONを1行出力し、送信指定時のみ同じ内容をHTTP POSTする。
-再送はせず、送信タイムアウト設定は0.1秒。送信遅延は処理周期に影響する。
+homeの+Yを相手方向に合わせる。C2を含む2視点から三角測量したYと撮影時刻の差分で
+vy_mpsを計算する。打ち出し中も両カメラの追跡を続ける。以下はconfig.jsonの暫定値。
 
-- valid=true なら x_m、y_m はhome絶対座標。frame_id は home、unit は m。
-  observation_stamp_ns は両観測の中間時刻、landing_stamp_ns は予測接地時刻。
-  c1_stamp_ns、c2_stamp_ns と合わせUnix時刻のナノ秒。
-- source_idは起動ごと、track_idは追跡ごと、prediction_idは観測ペアごとに発行する。
-  samplesは観測数、max_error_mは軌道の最大残差であり着地点誤差の保証ではない。
-- valid=false は reason を参照。ペア取得不能時は source_id、reported_stamp_ns、
-  reason=no_pair のみをvalidに添える。通信途絶時も以前の予測は使わない。
+- epsilon_mps=0.1。速度が +0.1 m/s 超で打ち出し、−0.1 m/s 未満で返球。
+  境界を含む中間域では予測を保留し、返球区間を切る。
+- direction_frames=3。負方向が連続3区間で返球と判定。最初の負方向変位の終点からだけ
+  軌道を近似する。5点以上、100 ms以上必要。欠測・追跡切れで全履歴を破棄する。
+- require_outbound=false なら返球から観測開始可能。trueでは同一追跡で連続した
+  正方向の移動を先に確認する必要がある。
+- home_boundary_y_m=0.0。予測着地点がこの値より小さいYのときだけ自陣とする。
+  実際の境界、軸の向き、速度のノイズは実測し、Jetsonの同名設定も合わせる。
 
-このプログラムは移動指令を発行しない。Jetsonブリッジで送信元、座標系、鮮度、
-残り時間、可動範囲、ミッション状態を再検証し、連続予測から目標を確定する必要がある。
-ブリッジ、実機キャリブレーション、同時配信の負荷・精度評価は別作業。
+有効な返球だけを標準出力にJSONで表示する。未検出、打ち出し中、判定保留、
+予測無効時には予測JSONもHTTP送信もない。送信有効時はJetsonの GET /ready で
+待機状態と移動条件を確認してから POST /landing する。通信失敗時は送信を見送り、
+過去の予測を再送しない。両プロジェクトを同時に更新すること。
+
+- direction=inbound、vy_mps、inbound_frames（連続負方向区間数）、samples（近似点数）。
+- source_idは起動、track_idは追跡、return_idは連続した返球区間、prediction_idは観測ごと。
+- valid=true、frame_id=home、unit=m、x_mとy_mは絶対位置。
+  observation_stamp_nsは両撮影時刻の中間、landing_stamp_nsは着地時刻。
+  c1_stamp_ns、c2_stamp_nsと合わせUnix時刻のナノ秒。max_error_mは近似の最大残差。
+
+既定のJetsonでは準備時間だけで1秒必要。短い飛行では予測が表示されても送信しない。
+実機キャリブレーション、同時配信の負荷、移動時間の評価が必要。

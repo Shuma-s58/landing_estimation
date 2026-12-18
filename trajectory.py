@@ -53,6 +53,15 @@ class Tracker:
     def __init__(self, cfg):
         self.cfg = cfg
         self.cameras = [Camera(cfg[name]) for name in ('c1', 'c2')]
+        self.epsilon = cfg.get('epsilon_mps', .1)
+        self.frames = cfg.get('direction_frames', 3)
+        self.boundary = cfg.get('home_boundary_y_m', 0.)
+        self.require_outbound = cfg.get('require_outbound', False)
+        if (type(self.frames) is not int or self.frames < 2
+                or type(self.require_outbound) is not bool
+                or any(type(v) not in (int, float) or not np.isfinite(v)
+                       for v in (self.epsilon, self.boundary)) or self.epsilon <= 0):
+            raise ValueError('invalid return settings')
         self.history = deque(maxlen=40)
         self.source = uuid.uuid4().hex
         self.reset()
@@ -60,7 +69,10 @@ class Tracker:
     def reset(self):
         self.history.clear()
         self.track = None
-        self.previous = None
+        self.previous = self.last = None
+        self.outbound_seen = False
+        self.positive = self.negative = 0
+        self.return_id = None
 
     def observe(self, stamps, detections, now):
         stamp = sum(stamps) // 2
@@ -78,18 +90,43 @@ class Tracker:
             if not np.isfinite(pixels).all():
                 raise ValueError('invalid_pixel')
             point = triangulate(self.cameras, pixels)
-            if self.history:
-                dt = (stamp - self.history[-1][0]) / 1e9
-                if (not 0 < dt <= .15 or any(t <= p for t, p in zip(stamps, self.previous))
-                        or np.linalg.norm(point - self.history[-1][1]) > .05 + 15 * dt):
-                    raise ValueError('track_discontinuity')
-            else:
+            last = self.last
+            if last is None:
                 self.track = uuid.uuid4().hex
+            else:
+                dt = (stamp - last[0]) / 1e9
+                if (not 0 < dt <= .15 or any(t <= p for t, p in zip(stamps, self.previous))
+                        or np.linalg.norm(point - last[1]) > .05 + 15 * dt):
+                    raise ValueError('track_discontinuity')
             self.previous = stamps
-            self.history.append((stamp, point))
+            self.last = stamp, point
+            result.update(track_id=self.track, reason='waiting')
+            if last is None:
+                return result
+            vy = float((point[1] - last[1][1]) / dt)
+            self.positive = self.positive + 1 if vy > self.epsilon else 0
+            if self.positive >= self.frames:
+                self.outbound_seen = True
+            if vy >= -self.epsilon:
+                self.history.clear()
+                self.negative = 0
+                self.return_id = None
+                result['reason'] = 'outbound' if self.positive else 'undecided'
+                return result
+            if self.require_outbound and not self.outbound_seen:
+                return result
+            # Only samples acquired after the first negative displacement enter the fit.
+            self.negative += 1
+            self.history.append(self.last)
             while stamp - self.history[0][0] > 400_000_000:
                 self.history.popleft()
-            result.update(track_id=self.track, samples=len(self.history))
+            if self.negative < self.frames:
+                return result
+            if self.return_id is None:
+                self.return_id = uuid.uuid4().hex
+            result.update(direction='inbound', vy_mps=vy, return_id=self.return_id,
+                          inbound_frames=self.negative, samples=len(self.history))
+            result.pop('reason')
             result.update(self.fit(stamp, now))
         except ValueError as exc:
             self.reset()
@@ -115,6 +152,8 @@ class Tracker:
         xy = p[:2] + v[:2] * dt
         if not np.isfinite(xy).all() or landing <= now or dt > 2:
             raise ValueError('outside_time_window')
+        if v[1] >= -self.epsilon or xy[1] >= self.boundary:
+            return dict(reason='not_home_return')
         if np.linalg.norm(xy) > self.cfg['max_radius_m']:
             return dict(reason='outside_home_radius')
         return dict(valid=True, x_m=float(xy[0]), y_m=float(xy[1]),

@@ -2,6 +2,7 @@
 import argparse
 import json
 from ipaddress import IPv4Address
+from urllib.parse import urljoin
 import logging
 import math
 import time
@@ -32,15 +33,31 @@ def detect(model, frames, confidence):
     return [result.boxes.xywh[:, :2].cpu().numpy() for result in results]
 
 
+def ready(url, result):
+    with urlopen(urljoin(url, '/ready'), timeout=.1) as response:
+        status = json.loads(response.read(4096))
+    now = time.time_ns()
+    distance = math.hypot(result['x_m'], result['y_m'])
+    return (status['ready'] is True
+            and 0 <= now - result['observation_stamp_ns'] <= 250_000_000
+            and distance <= status['radius_m']
+            and result['landing_stamp_ns'] - now >= 1e9 * (
+                status['delay_s'] + distance / status['speed_mps']))
+
+
 def publish(result, url):
+    if result.get('valid') is not True or result.get('direction') != 'inbound':
+        return
     body = json.dumps(result, allow_nan=False)
     print(body, flush=True)
     if url:
         request = Request(url, data=body.encode(), headers={'Content-Type': 'application/json'})
         try:
+            if not ready(url, result):
+                return
             with urlopen(request, timeout=.1):
                 pass
-        except (OSError, HTTPException) as error:
+        except (OSError, HTTPException, ValueError, KeyError, TypeError, ZeroDivisionError) as error:
             logging.warning('POST failed, dropping prediction: %s', error)
 
 
@@ -56,8 +73,6 @@ def live(cfg, tracker, url):
         except TimeoutError as error:
             tracker.reset()
             logging.warning('%s', error)
-            publish(dict(valid=False, source_id=tracker.source, reason='no_pair',
-                         reported_stamp_ns=time.time_ns()), url)
             continue
         if current != epoch:
             tracker.reset()
