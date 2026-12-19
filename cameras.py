@@ -1,5 +1,7 @@
 """Timestamped MJPEG and local USB input with bounded pairing queues."""
+import json
 import logging
+from pathlib import Path
 import threading
 import time
 from collections import deque
@@ -31,18 +33,63 @@ def remote(cfg):
             yield stamp, cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
 
 
+def c2_device(cfg):
+    # A USB camera's video number may change on reconnect or on a different PC.
+    model = cfg['c2'].get('model')
+    if not model:
+        if cfg['c2'].get('focus') is not None:
+            raise ValueError('Set c2.model before applying calibrated focus')
+        return cfg['c2_device']
+    matches = []
+    for device in Path('/sys/class/video4linux').glob('video*'):
+        if (model in (device / 'name').read_text()
+                and (device / 'index').read_text().strip() == '0'):
+            matches.append(int(device.name[5:]))
+    if len(matches) != 1:
+        raise OSError(f'Expected one {model}, found {len(matches)}')
+    return matches[0]
+
+
+def restore_focus(cap, target):
+    if type(target) is not int or not 0 <= target <= 40:
+        raise ValueError('Invalid C2 focus setting')
+    cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
+    time.sleep(.4)
+    if cap.get(cv2.CAP_PROP_AUTOFOCUS) != 0:
+        raise OSError('C2 autofocus still enabled')
+    cap.set(cv2.CAP_PROP_FOCUS, target)
+    time.sleep(.3)
+    check_focus(cap, target)
+
+
+def check_focus(cap, target):
+    if cap.get(cv2.CAP_PROP_AUTOFOCUS) != 0 or cap.get(cv2.CAP_PROP_FOCUS) != target:
+        raise OSError(f'C2 focus lock failed (expected {target})')
+
+
 def local(cfg):
-    cap = cv2.VideoCapture(cfg['c2_device'])
+    device = c2_device(cfg)
+    target = cfg['c2'].get('focus')
+    cap = cv2.VideoCapture(device, cv2.CAP_V4L2) if target is not None else cv2.VideoCapture(device)
     try:
+        if not cap.isOpened():
+            raise OSError(f'Cannot open /dev/video{device}')
         width, height = cfg['c2']['size']
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if target is not None:
+            restore_focus(cap, target)
+            logging.info('C2 /dev/video%d autofocus off, focus=%d', device, target)
+        next_check = 0
         while True:
             ok, frame = cap.read()
             stamp = time.time_ns()
             if not ok:
                 raise OSError('C2 read failed')
+            if target is not None and time.monotonic() >= next_check:
+                check_focus(cap, target)
+                next_check = time.monotonic() + 1
             yield stamp, frame
     finally:
         cap.release()
@@ -91,3 +138,17 @@ class Pairs:
                         return self.epoch, pair
                 self.condition.wait(max(0, deadline - time.monotonic()))
         raise TimeoutError('no synchronized pair')
+
+
+if __name__ == '__main__':
+    # Standalone C2 check without loading YOLO or contacting the bridge.
+    logging.basicConfig(level=logging.INFO)
+    config = json.loads(Path(__file__).with_name('config.json').read_text())
+    frames = local(config)
+    try:
+        _, image = next(frames)
+        if list(image.shape[1::-1]) != config['c2']['size']:
+            raise SystemExit('Resolution mismatch')
+        print('C2 OK', image.shape[1::-1])
+    finally:
+        frames.close()
